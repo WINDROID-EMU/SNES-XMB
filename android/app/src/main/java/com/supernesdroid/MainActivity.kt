@@ -20,6 +20,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -58,6 +59,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         private const val CAT_SETTINGS = 3
         private const val REQ_STORAGE_PERM = 1001
         private const val GITHUB_RELEASES_API = "https://api.github.com/repos/WINDROID-EMU/SNES-XMB/releases?per_page=5"
+        private const val GITHUB_RELEASES_ATOM = "https://github.com/WINDROID-EMU/SNES-XMB/releases.atom"
         private const val GITHUB_RELEASES_WEB = "https://github.com/WINDROID-EMU/SNES-XMB/releases"
     }
 
@@ -528,11 +530,10 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     badge = if (virtualPad) "ON" else "OFF",
                     iconAsset = "xmb/menu/controllers.png"
                 ) { toggleSetting("vpad") })
-                val (_, verName) = getAppVersionInfo()
                 val updTag = availableUpdateTag
                 items.add(XmbItem(
                     title = "Verificar Atualizações",
-                    subtitle = if (updTag != null) "Nova build disponível: $updTag (atual: $verName)" else "Versão atual: $verName — Checar no GitHub",
+                    subtitle = if (updTag != null) "Nova build disponível: $updTag" else "Checar nova build no GitHub",
                     badge = if (updTag != null) "NOVA!" else "GITHUB",
                     badgeColor = if (updTag != null) Xmb.ACCENT else Xmb.TEXT_CC,
                     iconAsset = Xmb.ICON_UPDATE_CHECK
@@ -1043,6 +1044,13 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
     }
 
     private fun hideSystemUi() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                window.attributes = lp
+            }
+        }
         @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -1611,46 +1619,69 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 )
                 val code = (res[0] as? String)?.toIntOrNull() ?: -1
                 val body = String((res[3] as? ByteArray) ?: ByteArray(0), Charsets.UTF_8)
-                if (code !in 200..299 || body.isBlank()) {
-                    if (!silent) {
-                        runOnUiThread {
-                            XmbToast.show(this, "Falha ao checar GitHub (HTTP $code)", Xmb.ICON_UPDATE_CHECK)
-                        }
-                    }
-                    return@Thread
-                }
-
-                val arr = JSONArray(body)
                 var latestTag: String? = null
                 var latestName: String? = null
                 var htmlUrl = GITHUB_RELEASES_WEB
                 var apkUrl: String? = null
+                var lastHttpCode = code
 
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    if (obj.optBoolean("draft", false)) continue
-                    latestTag = obj.optString("tag_name", "").trim()
-                    latestName = obj.optString("name", latestTag ?: "").trim()
-                    htmlUrl = obj.optString("html_url", GITHUB_RELEASES_WEB).ifBlank { GITHUB_RELEASES_WEB }
-                    val assets = obj.optJSONArray("assets")
-                    if (assets != null) {
-                        var debugApk: String? = null
-                        var releaseApk: String? = null
-                        for (j in 0 until assets.length()) {
-                            val asset = assets.optJSONObject(j) ?: continue
-                            val aName = asset.optString("name", "")
-                            val dl = asset.optString("browser_download_url", "")
-                            if (dl.endsWith(".apk", ignoreCase = true)) {
-                                if (aName.contains("release", ignoreCase = true)) {
-                                    releaseApk = dl
-                                } else if (debugApk == null) {
-                                    debugApk = dl
+                if (code in 200..299 && body.isNotBlank()) {
+                    val arr = JSONArray(body)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        if (obj.optBoolean("draft", false)) continue
+                        latestTag = obj.optString("tag_name", "").trim()
+                        latestName = obj.optString("name", latestTag).trim()
+                        htmlUrl = obj.optString("html_url", GITHUB_RELEASES_WEB).ifBlank { GITHUB_RELEASES_WEB }
+                        val assets = obj.optJSONArray("assets")
+                        if (assets != null) {
+                            var debugApk: String? = null
+                            var releaseApk: String? = null
+                            for (j in 0 until assets.length()) {
+                                val asset = assets.optJSONObject(j) ?: continue
+                                val aName = asset.optString("name", "")
+                                val dl = asset.optString("browser_download_url", "")
+                                if (dl.endsWith(".apk", ignoreCase = true)) {
+                                    if (aName.contains("release", ignoreCase = true)) {
+                                        releaseApk = dl
+                                    } else if (debugApk == null) {
+                                        debugApk = dl
+                                    }
                                 }
                             }
+                            apkUrl = debugApk ?: releaseApk
                         }
-                        apkUrl = debugApk ?: releaseApk
+                        break
                     }
-                    break
+                } else {
+                    // Fallback to GitHub Atom feed (no API rate limit / avoids HTTP 403)
+                    val atomRes = HttpHelper.request(
+                        GITHUB_RELEASES_ATOM,
+                        null,
+                        arrayOf("User-Agent: SuperNESDroid-XMB"),
+                        15,
+                        allowCompression = true
+                    )
+                    lastHttpCode = (atomRes[0] as? String)?.toIntOrNull() ?: -1
+                    val atomBody = String((atomRes[3] as? ByteArray) ?: ByteArray(0), Charsets.UTF_8)
+                    if (lastHttpCode in 200..299 && atomBody.isNotBlank()) {
+                        val entryMatch = Regex("""<entry>([\s\S]*?)</entry>""").find(atomBody)
+                        val entryXml = entryMatch?.groupValues?.get(1) ?: ""
+                        val tagMatch = Regex("""releases/tag/([^"<\s]+)""").find(entryXml)
+                        val titleMatch = Regex("""<title>([^<]+)</title>""").find(entryXml)
+                        latestTag = tagMatch?.groupValues?.get(1)?.trim()
+                        latestName = titleMatch?.groupValues?.get(1)?.trim() ?: latestTag
+                        if (!latestTag.isNullOrBlank()) {
+                            htmlUrl = "https://github.com/WINDROID-EMU/SNES-XMB/releases/tag/$latestTag"
+                        }
+                    } else {
+                        if (!silent) {
+                            runOnUiThread {
+                                XmbToast.show(this, "Falha ao checar GitHub (HTTP $lastHttpCode)", Xmb.ICON_UPDATE_CHECK)
+                            }
+                        }
+                        return@Thread
+                    }
                 }
 
                 if (latestTag.isNullOrBlank()) {
@@ -1678,7 +1709,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                             XmbDialog.show(
                                 this,
                                 title = "Atualização Disponível",
-                                message = "Versão atual: $localName (build $localCode)\nNova versão no GitHub: $latestName ($latestTag)\n\nDeseja baixar o novo APK?",
+                                message = "Nova versão no GitHub: $latestName ($latestTag)\n\nDeseja baixar o novo APK?",
                                 primaryLabel = "Baixar APK",
                                 onPrimary = {
                                     try {
@@ -1696,7 +1727,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                         availableUpdateUrl = null
                         rebuildItems()
                         if (!silent) {
-                            XmbToast.show(this, "Você já está na última build ($localName)", Xmb.ICON_UPDATE_CHECK)
+                            XmbToast.show(this, "Você já está na última build", Xmb.ICON_UPDATE_CHECK)
                         }
                     }
                 }
