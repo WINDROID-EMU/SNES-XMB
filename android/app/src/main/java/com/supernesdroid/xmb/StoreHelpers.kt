@@ -1,6 +1,10 @@
 package com.supernesdroid.xmb
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Environment
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
@@ -24,8 +28,24 @@ object PrefsHelper {
             .apply()
     }
 
-    fun getStoreDownloadDir(context: Context): File =
-        File(context.filesDir, "roms").apply { if (!exists()) mkdirs() }
+    fun hasStoragePermission(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun getStoreDownloadDir(context: Context): File {
+        if (hasStoragePermission(context)) {
+            val snesDir = File(Environment.getExternalStorageDirectory(), "SNES")
+            if (!snesDir.exists()) snesDir.mkdirs()
+            if (snesDir.isDirectory && snesDir.canWrite()) {
+                return snesDir
+            }
+        }
+        return File(context.filesDir, "roms").apply { if (!exists()) mkdirs() }
+    }
 }
 
 object HttpHelper {

@@ -52,9 +52,12 @@ public class EmulatorView extends View {
     private float dragOffsetY = 0f;
 
     private final MenuCallback menuCallback;
-    private Bitmap frameBitmap = Bitmap.createBitmap(256, 224, Bitmap.Config.ARGB_8888);
+    private Bitmap frontBitmap = Bitmap.createBitmap(256, 224, Bitmap.Config.RGB_565);
+    private Bitmap backBitmap = Bitmap.createBitmap(256, 224, Bitmap.Config.RGB_565);
+    private final Object frameLock = new Object();
     private int frameW = 256;
     private int frameH = 224;
+    private int lastPadAlpha = -1;
 
     private boolean aspect43 = true;
     private boolean showFps = true;
@@ -216,16 +219,32 @@ public class EmulatorView extends View {
         postInvalidate();
     }
 
+    public Bitmap acquireBackBitmap(int w, int h, boolean rgb565) {
+        Bitmap.Config desired = rgb565 ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888;
+        if (backBitmap.getWidth() != w || backBitmap.getHeight() != h || backBitmap.getConfig() != desired) {
+            backBitmap = Bitmap.createBitmap(w, h, desired);
+        }
+        return backBitmap;
+    }
+
+    public void commitFrame(int w, int h, int fps) {
+        if (w <= 0 || h <= 0) return;
+        synchronized (frameLock) {
+            Bitmap tmp = frontBitmap;
+            frontBitmap = backBitmap;
+            backBitmap = tmp;
+            frameW = w;
+            frameH = h;
+            currentFps = fps;
+        }
+        postInvalidate();
+    }
+
     public void updateFrame(int[] pixels, int w, int h, int fps) {
         if (w <= 0 || h <= 0) return;
-        if (frameBitmap.getWidth() != w || frameBitmap.getHeight() != h) {
-            frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-        }
-        frameW = w;
-        frameH = h;
-        currentFps = fps;
-        frameBitmap.setPixels(pixels, 0, w, 0, 0, w, h);
-        postInvalidate();
+        Bitmap dst = acquireBackBitmap(w, h, false);
+        dst.setPixels(pixels, 0, w, 0, 0, w, h);
+        commitFrame(w, h, fps);
     }
 
     private void syncInput() {
@@ -255,8 +274,12 @@ public class EmulatorView extends View {
             dstRect.set(0, 0, vw, vh);
         }
 
-        srcRect.set(0, 0, frameW, frameH);
-        canvas.drawBitmap(frameBitmap, srcRect, dstRect, paint);
+        synchronized (frameLock) {
+            srcRect.set(0, 0, frameW, frameH);
+            if (frontBitmap.getWidth() == frameW && frontBitmap.getHeight() == frameH) {
+                canvas.drawBitmap(frontBitmap, srcRect, dstRect, paint);
+            }
+        }
 
         if (editMode) {
             drawEditorGrid(canvas, vw, vh);
@@ -295,9 +318,21 @@ public class EmulatorView extends View {
         return Math.max(24f, getResources().getDisplayMetrics().density * 24f);
     }
 
+    private void applyPadAlpha(int alpha) {
+        if (alpha == lastPadAlpha) return;
+        lastPadAlpha = alpha;
+        Drawable[] drawables = {
+            svgL, svgR, svgDpadWell, svgDpadBody, svgAbxyWell,
+            svgBtnA, svgBtnB, svgBtnX, svgBtnY, svgPill
+        };
+        for (Drawable d : drawables) {
+            if (d != null) d.setAlpha(alpha);
+        }
+    }
+
     private void drawSvgController(Canvas canvas, int vw, int vh) {
         int alpha = Math.round(padOpacity * 255f);
-        int layer = canvas.saveLayerAlpha(0, 0, vw, vh, alpha);
+        applyPadAlpha(alpha);
 
         float basePad = Math.min(vw * 0.25f, vh * 0.44f);
         float dpadSize = basePad * grpScale[GRP_DPAD];
@@ -330,8 +365,6 @@ public class EmulatorView extends View {
         drawPillButton(canvas, selCx, selCy, selW, selH, "SELECT", (touchMask & SnesCore.BTN_SELECT) != 0);
         drawPillButton(canvas, staCx, staCy, staW, staH, "START", (touchMask & SnesCore.BTN_START) != 0);
         drawAbxyCluster(canvas, abxyCx, abxyCy, abxySize);
-
-        canvas.restoreToCount(layer);
 
         if (editMode) {
             drawGroupBox(canvas, GRP_DPAD, dpadCx, dpadCy, dpadSize, dpadSize);

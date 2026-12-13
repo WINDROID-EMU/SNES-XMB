@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/bitmap.h>
 #include <android/log.h>
 #include <cstdint>
 #include <cstring>
@@ -7,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <mutex>
+#include <thread>
 
 #include "libretro.h"
 #include "filter/xbrz.h"
@@ -24,9 +26,14 @@ static bool g_core_initialized = false;
 static bool g_game_loaded = false;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
 
+static uint16_t g_frame_565[MAX_W * MAX_H];
 static uint32_t g_frame_buf[MAX_W * MAX_H];
+static bool g_frame_is_565 = false;
 static int g_frame_w = 256;
 static int g_frame_h = 224;
+static int g_out_w = 256;
+static int g_out_h = 224;
+static double g_target_fps = 60.0988;
 static int g_xbrz_factor = 1;
 static std::vector<uint32_t> g_xbrz_buf;
 
@@ -84,18 +91,35 @@ static void retro_video_cb(const void *data, unsigned width, unsigned height, si
 
     if (g_pixel_format == RETRO_PIXEL_FORMAT_RGB565) {
         const auto *src_bytes = static_cast<const uint8_t *>(data);
-        for (unsigned y = 0; y < height; ++y) {
-            const auto *row = reinterpret_cast<const uint16_t *>(src_bytes + y * pitch);
-            uint32_t *dst = g_frame_buf + y * width;
-            for (unsigned x = 0; x < width; ++x) {
-                uint16_t p = row[x];
-                uint32_t r = ((p >> 11) & 0x1F) * 255 / 31;
-                uint32_t g = ((p >> 5) & 0x3F) * 255 / 63;
-                uint32_t b = (p & 0x1F) * 255 / 31;
-                dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        if (g_xbrz_factor <= 1) {
+            g_frame_is_565 = true;
+            const size_t rowBytes = static_cast<size_t>(width) * sizeof(uint16_t);
+            if (pitch == rowBytes) {
+                std::memcpy(g_frame_565, src_bytes, rowBytes * height);
+            } else {
+                for (unsigned y = 0; y < height; ++y) {
+                    std::memcpy(g_frame_565 + y * width, src_bytes + y * pitch, rowBytes);
+                }
+            }
+        } else {
+            g_frame_is_565 = false;
+            for (unsigned y = 0; y < height; ++y) {
+                const auto *row = reinterpret_cast<const uint16_t *>(src_bytes + y * pitch);
+                uint32_t *dst = g_frame_buf + y * width;
+                for (unsigned x = 0; x < width; ++x) {
+                    uint16_t p = row[x];
+                    uint32_t r5 = (p >> 11) & 0x1Fu;
+                    uint32_t g6 = (p >> 5) & 0x3Fu;
+                    uint32_t b5 = p & 0x1Fu;
+                    uint32_t r = (r5 << 3) | (r5 >> 2);
+                    uint32_t g = (g6 << 2) | (g6 >> 4);
+                    uint32_t b = (b5 << 3) | (b5 >> 2);
+                    dst[x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                }
             }
         }
     } else {
+        g_frame_is_565 = false;
         const auto *src_bytes = static_cast<const uint8_t *>(data);
         for (unsigned y = 0; y < height; ++y) {
             const auto *row = reinterpret_cast<const uint32_t *>(src_bytes + y * pitch);
@@ -192,8 +216,146 @@ Java_com_supernesdroid_SnesCore_nativeLoadRom(JNIEnv *env, jclass, jbyteArray ro
     retro_get_system_av_info(&av);
     g_frame_w = static_cast<int>(av.geometry.base_width);
     g_frame_h = static_cast<int>(av.geometry.base_height);
+    g_target_fps = (av.timing.fps > 20.0 && av.timing.fps < 120.0) ? av.timing.fps : 60.0988;
     LOGI("ROM loaded: %s (%dx%d, %.2f fps, %.0f Hz)", g_rom_path.c_str(),
          g_frame_w, g_frame_h, av.timing.fps, av.timing.sample_rate);
+    return JNI_TRUE;
+}
+
+static const uint32_t *run_xbrz_if_needed(int &outW, int &outH) {
+    outW = g_frame_w;
+    outH = g_frame_h;
+    if (g_xbrz_factor >= 2 && g_xbrz_factor <= 4 && !g_frame_is_565) {
+        outW = g_frame_w * g_xbrz_factor;
+        outH = g_frame_h * g_xbrz_factor;
+        size_t needed = static_cast<size_t>(outW) * static_cast<size_t>(outH);
+        if (g_xbrz_buf.size() < needed) {
+            g_xbrz_buf.resize(needed);
+        }
+        if (g_xbrz_factor >= 3 && g_frame_h >= 64) {
+            int mid = g_frame_h / 2;
+            std::thread worker([&]() {
+                xbrz::scale(static_cast<size_t>(g_xbrz_factor),
+                            g_frame_buf,
+                            g_xbrz_buf.data(),
+                            g_frame_w,
+                            g_frame_h,
+                            xbrz::ColorFormat::ARGB,
+                            xbrz::ScalerCfg(),
+                            0, mid);
+            });
+            xbrz::scale(static_cast<size_t>(g_xbrz_factor),
+                        g_frame_buf,
+                        g_xbrz_buf.data(),
+                        g_frame_w,
+                        g_frame_h,
+                        xbrz::ColorFormat::ARGB,
+                        xbrz::ScalerCfg(),
+                        mid, g_frame_h);
+            worker.join();
+        } else {
+            xbrz::scale(static_cast<size_t>(g_xbrz_factor),
+                        g_frame_buf,
+                        g_xbrz_buf.data(),
+                        g_frame_w,
+                        g_frame_h,
+                        xbrz::ColorFormat::ARGB);
+        }
+        return g_xbrz_buf.data();
+    }
+    return g_frame_buf;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_supernesdroid_SnesCore_nativeRunFrameStep(JNIEnv *env, jclass, jintArray outDims) {
+    if (!g_game_loaded) return 0;
+
+    g_audio_count = 0;
+    retro_run();
+
+    int outW = g_frame_w;
+    int outH = g_frame_h;
+    run_xbrz_if_needed(outW, outH);
+    g_out_w = outW;
+    g_out_h = outH;
+
+    if (outDims && env->GetArrayLength(outDims) >= 2) {
+        jint dims[2] = {outW, outH};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+    }
+    return static_cast<jint>(g_audio_count);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_supernesdroid_SnesCore_nativeIsRgb565(JNIEnv *, jclass) {
+    return g_frame_is_565 ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_supernesdroid_SnesCore_nativeGetTargetFps(JNIEnv *, jclass) {
+    return static_cast<jdouble>(g_target_fps);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_supernesdroid_SnesCore_nativeCopyFrameToBitmap(JNIEnv *env, jclass, jobject outBitmap) {
+    if (!outBitmap || g_out_w <= 0 || g_out_h <= 0) return JNI_FALSE;
+
+    AndroidBitmapInfo info{};
+    if (AndroidBitmap_getInfo(env, outBitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) {
+        return JNI_FALSE;
+    }
+    if (static_cast<int>(info.width) != g_out_w || static_cast<int>(info.height) != g_out_h) {
+        return JNI_FALSE;
+    }
+
+    void *pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, outBitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS || !pixels) {
+        return JNI_FALSE;
+    }
+
+    if (g_frame_is_565 && info.format == ANDROID_BITMAP_FORMAT_RGB_565) {
+        const size_t rowBytes = static_cast<size_t>(g_out_w) * sizeof(uint16_t);
+        auto *dstBytes = static_cast<uint8_t *>(pixels);
+        if (info.stride == rowBytes) {
+            std::memcpy(dstBytes, g_frame_565, rowBytes * static_cast<size_t>(g_out_h));
+        } else {
+            for (int y = 0; y < g_out_h; ++y) {
+                std::memcpy(dstBytes + y * info.stride, g_frame_565 + y * g_out_w, rowBytes);
+            }
+        }
+    } else if (info.format == ANDROID_BITMAP_FORMAT_RGBA_8888) {
+        const uint32_t *src = (g_xbrz_factor >= 2 && g_xbrz_factor <= 4 && !g_frame_is_565)
+                                  ? g_xbrz_buf.data()
+                                  : g_frame_buf;
+        auto *dstBytes = static_cast<uint8_t *>(pixels);
+        if (g_frame_is_565) {
+            for (int y = 0; y < g_out_h; ++y) {
+                const uint16_t *sRow = g_frame_565 + y * g_out_w;
+                auto *dRow = reinterpret_cast<uint32_t *>(dstBytes + y * info.stride);
+                for (int x = 0; x < g_out_w; ++x) {
+                    uint16_t p = sRow[x];
+                    uint32_t r5 = (p >> 11) & 0x1Fu;
+                    uint32_t g6 = (p >> 5) & 0x3Fu;
+                    uint32_t b5 = p & 0x1Fu;
+                    uint32_t r = (r5 << 3) | (r5 >> 2);
+                    uint32_t g = (g6 << 2) | (g6 >> 4);
+                    uint32_t b = (b5 << 3) | (b5 >> 2);
+                    dRow[x] = 0xFF000000u | (b << 16) | (g << 8) | r;
+                }
+            }
+        } else {
+            for (int y = 0; y < g_out_h; ++y) {
+                const uint32_t *sRow = src + y * g_out_w;
+                auto *dRow = reinterpret_cast<uint32_t *>(dstBytes + y * info.stride);
+                for (int x = 0; x < g_out_w; ++x) {
+                    uint32_t c = sRow[x];
+                    dRow[x] = (c & 0xFF00FF00u) | ((c & 0x00FF0000u) >> 16) | ((c & 0x000000FFu) << 16);
+                }
+            }
+        }
+    }
+
+    AndroidBitmap_unlockPixels(env, outBitmap);
     return JNI_TRUE;
 }
 
@@ -206,22 +368,20 @@ Java_com_supernesdroid_SnesCore_nativeRunFrame(JNIEnv *env, jclass, jintArray ou
 
     int outW = g_frame_w;
     int outH = g_frame_h;
-    const uint32_t *srcPtr = g_frame_buf;
-
-    if (g_xbrz_factor >= 2 && g_xbrz_factor <= 4) {
-        outW = g_frame_w * g_xbrz_factor;
-        outH = g_frame_h * g_xbrz_factor;
-        size_t needed = static_cast<size_t>(outW) * static_cast<size_t>(outH);
-        if (g_xbrz_buf.size() < needed) {
-            g_xbrz_buf.resize(needed);
+    const uint32_t *srcPtr = run_xbrz_if_needed(outW, outH);
+    if (g_frame_is_565) {
+        int total = g_frame_w * g_frame_h;
+        for (int i = 0; i < total; ++i) {
+            uint16_t p = g_frame_565[i];
+            uint32_t r5 = (p >> 11) & 0x1Fu;
+            uint32_t g6 = (p >> 5) & 0x3Fu;
+            uint32_t b5 = p & 0x1Fu;
+            uint32_t r = (r5 << 3) | (r5 >> 2);
+            uint32_t g = (g6 << 2) | (g6 >> 4);
+            uint32_t b = (b5 << 3) | (b5 >> 2);
+            g_frame_buf[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
         }
-        xbrz::scale(static_cast<size_t>(g_xbrz_factor),
-                    g_frame_buf,
-                    g_xbrz_buf.data(),
-                    g_frame_w,
-                    g_frame_h,
-                    xbrz::ColorFormat::ARGB);
-        srcPtr = g_xbrz_buf.data();
+        srcPtr = g_frame_buf;
     }
 
     int pixelCount = outW * outH;

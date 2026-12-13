@@ -26,6 +26,10 @@ public final class SnesCore {
     public static native void nativeInit(String saveDir);
     public static native boolean nativeLoadRom(byte[] romData, String romName);
     public static native int nativeRunFrame(int[] outPixels, int[] outDims);
+    public static native int nativeRunFrameStep(int[] outDims);
+    public static native boolean nativeCopyFrameToBitmap(android.graphics.Bitmap outBitmap);
+    public static native boolean nativeIsRgb565();
+    public static native double nativeGetTargetFps();
     public static native int nativeGetAudioSamples(short[] outAudio);
     public static native void nativeSetInput(int port, int mask);
     public static native void nativeReset();

@@ -1,11 +1,18 @@
 package com.supernesdroid
 
+import android.Manifest
 import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
@@ -35,6 +42,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.concurrent.locks.LockSupport
 import java.util.zip.ZipInputStream
 
 class MainActivity : Activity(), EmulatorView.MenuCallback {
@@ -46,7 +54,10 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         private const val CAT_STORE = 1
         private const val CAT_ACHIEVEMENTS = 2
         private const val CAT_SETTINGS = 3
+        private const val REQ_STORAGE_PERM = 1001
     }
+
+    private var storagePromptShown = false
 
     private val categoryLabels = listOf("Jogos", "Loja", "Conquistas", "Ajustes")
     private val categoryIcons = listOf(
@@ -113,7 +124,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         hideSystemUi()
 
         saveDir = File(filesDir, "saves").apply { mkdirs() }
-        romDir = File(filesDir, "roms").apply { mkdirs() }
+        romDir = PrefsHelper.getStoreDownloadDir(this)
 
         val prefs = getSharedPreferences("xmb_prefs", MODE_PRIVATE)
         audioEnabled = prefs.getBoolean("audio", true)
@@ -247,6 +258,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
     private fun selectCategory(index: Int) {
         currentCategory = index.coerceIn(0, categoryLabels.size - 1)
         rebuildItems()
+        ensureStoragePermissionAndRomDir()
     }
 
     private fun rebuildItems() {
@@ -544,6 +556,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         ed.apply()
         emuView.setOptions(aspect43, showFps, virtualPad)
         rebuildItems()
+        ensureStoragePermissionAndRomDir()
     }
 
     private fun readAllBytes(isStream: InputStream): ByteArray {
@@ -894,6 +907,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         raClient.logout()
         XmbToast.show(this, "Desconectado do RetroAchievements", Xmb.ICON_ACHIEVEMENTS)
         rebuildItems()
+        ensureStoragePermissionAndRomDir()
     }
 
     private fun startEmulationLoop() {
@@ -917,30 +931,38 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
-            .setBufferSizeInBytes(maxOf(minBuf, 8192))
+            .setBufferSizeInBytes(maxOf(minBuf * 3, 24576))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
         audioTrack?.play()
 
         emuThread = Thread({
-            val pixels = IntArray(2048 * 1920)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             val dims = IntArray(2)
             val audio = ShortArray(8192)
             var fpsTimer = System.nanoTime()
             var pingTimer = System.nanoTime()
+            var nextFrameNs = System.nanoTime()
             var frames = 0
-            var fps = 60
-            val frameNs = 16_666_667L
+            val targetFps = SnesCore.nativeGetTargetFps().coerceIn(30.0, 120.0)
+            var fps = kotlin.math.round(targetFps).toInt()
+            val frameNs = (1_000_000_000.0 / targetFps).toLong()
             val pingIntervalNs = 120_000_000_000L
 
             while (emuRunning) {
-                val t0 = System.nanoTime()
-                val samples = SnesCore.nativeRunFrame(pixels, dims)
-                emuView.updateFrame(pixels, dims[0], dims[1], fps)
+                val samples = SnesCore.nativeRunFrameStep(dims)
+                if (dims[0] > 0 && dims[1] > 0) {
+                    val bmp = emuView.acquireBackBitmap(dims[0], dims[1], SnesCore.nativeIsRgb565())
+                    if (SnesCore.nativeCopyFrameToBitmap(bmp)) {
+                        emuView.commitFrame(dims[0], dims[1], fps)
+                    }
+                }
 
                 if (audioEnabled && samples > 0) {
                     val got = SnesCore.nativeGetAudioSamples(audio)
-                    if (got > 0) audioTrack?.write(audio, 0, got)
+                    if (got > 0) {
+                        audioTrack?.write(audio, 0, got, AudioTrack.WRITE_BLOCKING)
+                    }
                 }
 
                 frames++
@@ -955,11 +977,20 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     Thread({ raClient.sendPing() }, "RAPingThread").start()
                 }
 
-                val sleepNs = frameNs - (System.nanoTime() - t0)
-                if (sleepNs > 1_000_000L) {
-                    try {
-                        Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
-                    } catch (_: InterruptedException) {}
+                nextFrameNs += frameNs
+                val nowAfter = System.nanoTime()
+                val remainingNs = nextFrameNs - nowAfter
+                if (remainingNs > 1_500_000L) {
+                    LockSupport.parkNanos(remainingNs - 1_000_000L)
+                    while (emuRunning && System.nanoTime() < nextFrameNs) {
+                        Thread.yield()
+                    }
+                } else if (remainingNs > 0L) {
+                    while (emuRunning && System.nanoTime() < nextFrameNs) {
+                        Thread.yield()
+                    }
+                } else if (remainingNs < -frameNs * 3L) {
+                    nextFrameNs = nowAfter
                 }
             }
         }, "SnesEmuThread").apply { start() }
@@ -1457,6 +1488,57 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
             return
         }
         super.onBackPressed()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val updatedDir = PrefsHelper.getStoreDownloadDir(this)
+        if (updatedDir.absolutePath != romDir.absolutePath) {
+            romDir = updatedDir
+            rebuildItems()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_STORAGE_PERM) {
+            val updatedDir = PrefsHelper.getStoreDownloadDir(this)
+            if (updatedDir.absolutePath != romDir.absolutePath) {
+                romDir = updatedDir
+                rebuildItems()
+            }
+        }
+    }
+
+    private fun ensureStoragePermissionAndRomDir() {
+        if (PrefsHelper.hasStoragePermission(this) || storagePromptShown) return
+        storagePromptShown = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            XmbDialog.show(
+                this,
+                title = "Pasta SNES na raiz",
+                message = "Permita o acesso aos arquivos para o emulador criar e usar a pasta SNES na raiz do aparelho como padrão para suas ROMs.",
+                primaryLabel = "Permitir",
+                onPrimary = {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                    }
+                },
+                secondaryLabel = "Depois"
+            )
+        } else {
+            requestPermissions(
+                arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE),
+                REQ_STORAGE_PERM
+            )
+        }
     }
 
     override fun onPause() {

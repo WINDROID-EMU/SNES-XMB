@@ -89,5 +89,6 @@ add_library(snesdroid SHARED
 
 target_link_libraries(snesdroid
     android
+    jnigraphics
     log
 )

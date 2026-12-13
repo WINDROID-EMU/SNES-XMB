@@ -21,7 +21,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags "-std=c++14 -O2 -fexceptions"
+                cFlags "-O3"
+                cppFlags "-std=c++14 -O3 -fexceptions"
                 arguments "-DANDROID_STL=c++_shared"
             }
         }
