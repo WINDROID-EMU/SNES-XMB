@@ -24,6 +24,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.supernesdroid.xmb.HttpHelper
 import com.supernesdroid.xmb.PrefsHelper
 import com.supernesdroid.xmb.StoreCatalog
 import com.supernesdroid.xmb.TorrentStoreManager
@@ -44,6 +45,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.concurrent.locks.LockSupport
 import java.util.zip.ZipInputStream
+import org.json.JSONArray
 
 class MainActivity : Activity(), EmulatorView.MenuCallback {
 
@@ -55,9 +57,15 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         private const val CAT_ACHIEVEMENTS = 2
         private const val CAT_SETTINGS = 3
         private const val REQ_STORAGE_PERM = 1001
+        private const val GITHUB_RELEASES_API = "https://api.github.com/repos/WINDROID-EMU/SNES-XMB/releases?per_page=5"
+        private const val GITHUB_RELEASES_WEB = "https://github.com/WINDROID-EMU/SNES-XMB/releases"
     }
 
     private var storagePromptShown = false
+    @Volatile private var updateCheckRunning = false
+    @Volatile private var availableUpdateTag: String? = null
+    @Volatile private var availableUpdateName: String? = null
+    @Volatile private var availableUpdateUrl: String? = null
 
     private val categoryLabels = listOf("Jogos", "Loja", "Conquistas", "Ajustes")
     private val categoryIcons = listOf(
@@ -231,6 +239,8 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         setContentView(rootLayout)
 
         selectCategory(CAT_GAMES)
+        ensureStoragePermissionAndRomDir()
+        checkGitHubUpdate(silent = true)
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -518,6 +528,15 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     badge = if (virtualPad) "ON" else "OFF",
                     iconAsset = "xmb/menu/controllers.png"
                 ) { toggleSetting("vpad") })
+                val (_, verName) = getAppVersionInfo()
+                val updTag = availableUpdateTag
+                items.add(XmbItem(
+                    title = "Verificar Atualizações",
+                    subtitle = if (updTag != null) "Nova build disponível: $updTag (atual: $verName)" else "Versão atual: $verName — Checar no GitHub",
+                    badge = if (updTag != null) "NOVA!" else "GITHUB",
+                    badgeColor = if (updTag != null) Xmb.ACCENT else Xmb.TEXT_CC,
+                    iconAsset = Xmb.ICON_UPDATE_CHECK
+                ) { checkGitHubUpdate(silent = false) })
             }
         }
         return items
@@ -556,7 +575,6 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         ed.apply()
         emuView.setOptions(aspect43, showFps, virtualPad)
         rebuildItems()
-        ensureStoragePermissionAndRomDir()
     }
 
     private fun readAllBytes(isStream: InputStream): ByteArray {
@@ -1539,6 +1557,159 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 REQ_STORAGE_PERM
             )
         }
+    }
+
+    private fun getAppVersionInfo(): Pair<Long, String> {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pi.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pi.versionCode.toLong()
+            }
+            code to (pi.versionName ?: "1.0-xmb")
+        } catch (_: Exception) {
+            1L to "1.0-xmb"
+        }
+    }
+
+    private fun isRemoteReleaseNewer(remoteTag: String, localCode: Long, localName: String): Boolean {
+        val buildMatch = Regex("""build-(\d+)""", RegexOption.IGNORE_CASE).find(remoteTag)
+        if (buildMatch != null) {
+            val remoteBuild = buildMatch.groupValues[1].toLongOrNull() ?: 0L
+            return remoteBuild > localCode
+        }
+        val semverRe = Regex("""(\d+)\.(\d+)(?:\.(\d+))?""")
+        val rMatch = semverRe.find(remoteTag)
+        val lMatch = semverRe.find(localName)
+        if (rMatch != null && lMatch != null) {
+            for (i in 1..3) {
+                val rv = rMatch.groupValues[i].toIntOrNull() ?: 0
+                val lv = lMatch.groupValues[i].toIntOrNull() ?: 0
+                if (rv != lv) return rv > lv
+            }
+            return false
+        }
+        return remoteTag.isNotBlank() && !remoteTag.equals(localName, ignoreCase = true)
+    }
+
+    private fun checkGitHubUpdate(silent: Boolean) {
+        if (updateCheckRunning) return
+        updateCheckRunning = true
+        if (!silent) {
+            XmbToast.show(this, "Verificando atualizações no GitHub...", Xmb.ICON_UPDATE_CHECK)
+        }
+        Thread({
+            try {
+                val res = HttpHelper.request(
+                    GITHUB_RELEASES_API,
+                    null,
+                    arrayOf("Accept: application/vnd.github+json", "User-Agent: SuperNESDroid-XMB"),
+                    15,
+                    allowCompression = true
+                )
+                val code = (res[0] as? String)?.toIntOrNull() ?: -1
+                val body = String((res[3] as? ByteArray) ?: ByteArray(0), Charsets.UTF_8)
+                if (code !in 200..299 || body.isBlank()) {
+                    if (!silent) {
+                        runOnUiThread {
+                            XmbToast.show(this, "Falha ao checar GitHub (HTTP $code)", Xmb.ICON_UPDATE_CHECK)
+                        }
+                    }
+                    return@Thread
+                }
+
+                val arr = JSONArray(body)
+                var latestTag: String? = null
+                var latestName: String? = null
+                var htmlUrl = GITHUB_RELEASES_WEB
+                var apkUrl: String? = null
+
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optBoolean("draft", false)) continue
+                    latestTag = obj.optString("tag_name", "").trim()
+                    latestName = obj.optString("name", latestTag ?: "").trim()
+                    htmlUrl = obj.optString("html_url", GITHUB_RELEASES_WEB).ifBlank { GITHUB_RELEASES_WEB }
+                    val assets = obj.optJSONArray("assets")
+                    if (assets != null) {
+                        var debugApk: String? = null
+                        var releaseApk: String? = null
+                        for (j in 0 until assets.length()) {
+                            val asset = assets.optJSONObject(j) ?: continue
+                            val aName = asset.optString("name", "")
+                            val dl = asset.optString("browser_download_url", "")
+                            if (dl.endsWith(".apk", ignoreCase = true)) {
+                                if (aName.contains("release", ignoreCase = true)) {
+                                    releaseApk = dl
+                                } else if (debugApk == null) {
+                                    debugApk = dl
+                                }
+                            }
+                        }
+                        apkUrl = debugApk ?: releaseApk
+                    }
+                    break
+                }
+
+                if (latestTag.isNullOrBlank()) {
+                    if (!silent) {
+                        runOnUiThread {
+                            XmbToast.show(this, "Nenhuma release encontrada no GitHub", Xmb.ICON_UPDATE_CHECK)
+                        }
+                    }
+                    return@Thread
+                }
+
+                val (localCode, localName) = getAppVersionInfo()
+                val hasUpdate = isRemoteReleaseNewer(latestTag, localCode, localName)
+                val targetUrl = apkUrl ?: htmlUrl
+
+                runOnUiThread {
+                    if (hasUpdate) {
+                        availableUpdateTag = latestTag
+                        availableUpdateName = latestName
+                        availableUpdateUrl = targetUrl
+                        rebuildItems()
+                        if (silent) {
+                            XmbToast.show(this, "Nova atualização no GitHub: $latestTag", Xmb.ICON_UPDATE_CHECK, longDuration = true)
+                        } else {
+                            XmbDialog.show(
+                                this,
+                                title = "Atualização Disponível",
+                                message = "Versão atual: $localName (build $localCode)\nNova versão no GitHub: $latestName ($latestTag)\n\nDeseja baixar o novo APK?",
+                                primaryLabel = "Baixar APK",
+                                onPrimary = {
+                                    try {
+                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                                    } catch (_: Exception) {
+                                        XmbToast.show(this, "Não foi possível abrir o link", Xmb.ICON_UPDATE_CHECK)
+                                    }
+                                },
+                                secondaryLabel = "Depois"
+                            )
+                        }
+                    } else {
+                        availableUpdateTag = null
+                        availableUpdateName = null
+                        availableUpdateUrl = null
+                        rebuildItems()
+                        if (!silent) {
+                            XmbToast.show(this, "Você já está na última build ($localName)", Xmb.ICON_UPDATE_CHECK)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (!silent) {
+                    runOnUiThread {
+                        XmbToast.show(this, "Erro ao verificar update: ${e.message ?: "rede"}", Xmb.ICON_UPDATE_CHECK)
+                    }
+                }
+            } finally {
+                updateCheckRunning = false
+            }
+        }, "GitHubUpdateThread").start()
     }
 
     override fun onPause() {
