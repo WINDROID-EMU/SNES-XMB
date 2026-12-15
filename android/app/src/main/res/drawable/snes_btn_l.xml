@@ -19,9 +19,4 @@
             </gradient>
         </aapt:attr>
     </path>
-    <path
-        android:pathData="M 22,16 C 48,11 86,11 142,11"
-        android:strokeWidth="1.5"
-        android:strokeColor="#47FFFFFF"
-        android:strokeLineCap="round" />
 </vector>
