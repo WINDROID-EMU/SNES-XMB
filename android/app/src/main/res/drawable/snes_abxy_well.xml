@@ -20,19 +20,19 @@
         </aapt:attr>
     </path>
     <group
-        android:pivotX="100"
-        android:pivotY="81"
-        android:rotation="-34">
+        android:pivotX="84.5"
+        android:pivotY="84.5"
+        android:rotation="-45">
         <path
-            android:pathData="M 61,54 L 139,54 A 27,27 0 0,1 166,81 A 27,27 0 0,1 139,108 L 61,108 A 27,27 0 0,1 34,81 A 27,27 0 0,1 61,54 Z"
+            android:pathData="M 41.4,56.5 L 127.6,56.5 A 28,28 0 0,1 127.6,112.5 L 41.4,112.5 A 28,28 0 0,1 41.4,56.5 Z"
             android:fillColor="#0FFFFFFF" />
     </group>
     <group
-        android:pivotX="130"
-        android:pivotY="149"
-        android:rotation="-34">
+        android:pivotX="145.5"
+        android:pivotY="145.5"
+        android:rotation="-45">
         <path
-            android:pathData="M 91,122 L 169,122 A 27,27 0 0,1 196,149 A 27,27 0 0,1 169,176 L 91,176 A 27,27 0 0,1 64,149 A 27,27 0 0,1 91,122 Z"
+            android:pathData="M 102.4,117.5 L 188.6,117.5 A 28,28 0 0,1 188.6,173.5 L 102.4,173.5 A 28,28 0 0,1 102.4,117.5 Z"
             android:fillColor="#0FFFFFFF" />
     </group>
 </vector>
