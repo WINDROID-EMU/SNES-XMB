@@ -129,6 +129,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
     private var gamepadConnected = false
     private var inputManager: InputManager? = null
     private var xbrzFactor = 1
+    private var nearestFilter = false
     private var snesCore = SnesCore.CORE_SNES9X
     private var libraryRaSyncing = false
 
@@ -195,6 +196,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
             registerInputDeviceListener(inputDeviceListener, Handler(Looper.getMainLooper()))
         }
         xbrzFactor = prefs.getInt("xbrz_factor", 1)
+        nearestFilter = prefs.getBoolean("nearest_filter", false)
         snesCore = prefs.getInt("snes_core", SnesCore.CORE_SNES9X)
 
         SnesCore.nativeSetCore(snesCore)
@@ -213,6 +215,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
         emuView = EmulatorView(this, this).apply {
             visibility = View.GONE
             setOptions(aspect43, showFps, effectiveVirtualPad())
+            setNearestFilter(nearestFilter)
         }
 
         xmbContainer = FrameLayout(this)
@@ -569,6 +572,13 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     iconAsset = "xmb/menu/graphics_ingame.png"
                 ) { toggleSetting("xbrz") })
                 items.add(XmbItem(
+                    title = "Filtro Nearest (Pixelado)",
+                    subtitle = if (nearestFilter) "Ativado (Pixels nítidos sem borrão)" else "Desativado (Suavização Bilinear)",
+                    badge = if (nearestFilter) "ON" else "OFF",
+                    badgeColor = if (nearestFilter) Xmb.ACCENT else Xmb.TEXT_CC,
+                    iconAsset = "xmb/menu/graphics_ingame.png"
+                ) { toggleSetting("nearest") })
+                items.add(XmbItem(
                     title = "Saída de Áudio",
                     subtitle = if (audioEnabled) "Ativado (32 kHz Estéreo)" else "Silenciado",
                     badge = if (audioEnabled) "ON" else "OFF",
@@ -641,6 +651,11 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 }
                 ed.putInt("xbrz_factor", xbrzFactor)
                 SnesCore.nativeSetXbrzFilter(xbrzFactor)
+            }
+            "nearest" -> {
+                nearestFilter = !nearestFilter
+                ed.putBoolean("nearest_filter", nearestFilter)
+                emuView.setNearestFilter(nearestFilter)
             }
             "core" -> {
                 snesCore = if (snesCore == SnesCore.CORE_SNES9X) SnesCore.CORE_MESEN2 else SnesCore.CORE_SNES9X

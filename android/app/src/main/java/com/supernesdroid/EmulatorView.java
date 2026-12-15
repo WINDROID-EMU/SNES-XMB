@@ -220,6 +220,11 @@ public class EmulatorView extends View {
         postInvalidate();
     }
 
+    public void setNearestFilter(boolean nearest) {
+        paint.setFilterBitmap(!nearest);
+        postInvalidate();
+    }
+
     public Bitmap acquireBackBitmap(int w, int h, boolean rgb565) {
         Bitmap.Config desired = rgb565 ? Bitmap.Config.RGB_565 : Bitmap.Config.ARGB_8888;
         if (backBitmap.getWidth() != w || backBitmap.getHeight() != h || backBitmap.getConfig() != desired) {
