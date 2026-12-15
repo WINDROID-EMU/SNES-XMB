@@ -564,20 +564,24 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                     badgeColor = if (snesCore == SnesCore.CORE_MESEN2) Xmb.ACCENT else Xmb.TEXT_CC,
                     iconAsset = "xmb/menu/advanced.png"
                 ) { toggleSetting("core") })
+                val filterSubtitle = when {
+                    xbrzFactor >= 2 -> "${xbrzFactor}xBRZ Suavização HD"
+                    nearestFilter -> "Nearest (Pixels nítidos sem borrão)"
+                    else -> "Bilinear (Nativo suave)"
+                }
+                val filterBadge = when {
+                    xbrzFactor >= 2 -> "${xbrzFactor}xBRZ"
+                    nearestFilter -> "NEAREST"
+                    else -> "BILINEAR"
+                }
+                val filterActive = xbrzFactor >= 2 || nearestFilter
                 items.add(XmbItem(
-                    title = "Filtro de Vídeo (xBRZ)",
-                    subtitle = if (xbrzFactor <= 1) "Desativado (Nativo)" else "${xbrzFactor}xBRZ Suavização HD",
-                    badge = if (xbrzFactor <= 1) "OFF" else "${xbrzFactor}xBRZ",
-                    badgeColor = if (xbrzFactor > 1) Xmb.ACCENT else Xmb.TEXT_CC,
+                    title = "Filtro de Vídeo",
+                    subtitle = filterSubtitle,
+                    badge = filterBadge,
+                    badgeColor = if (filterActive) Xmb.ACCENT else Xmb.TEXT_CC,
                     iconAsset = "xmb/menu/graphics_ingame.png"
-                ) { toggleSetting("xbrz") })
-                items.add(XmbItem(
-                    title = "Filtro Nearest (Pixelado)",
-                    subtitle = if (nearestFilter) "Ativado (Pixels nítidos sem borrão)" else "Desativado (Suavização Bilinear)",
-                    badge = if (nearestFilter) "ON" else "OFF",
-                    badgeColor = if (nearestFilter) Xmb.ACCENT else Xmb.TEXT_CC,
-                    iconAsset = "xmb/menu/graphics_ingame.png"
-                ) { toggleSetting("nearest") })
+                ) { toggleSetting("filter") })
                 items.add(XmbItem(
                     title = "Saída de Áudio",
                     subtitle = if (audioEnabled) "Ativado (32 kHz Estéreo)" else "Silenciado",
@@ -642,19 +646,32 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 virtualPad = !virtualPad
                 ed.putBoolean("vpad", virtualPad)
             }
-            "xbrz" -> {
-                xbrzFactor = when (xbrzFactor) {
-                    1 -> 2
-                    2 -> 3
-                    3 -> 4
-                    else -> 1
+            "filter" -> {
+                when {
+                    xbrzFactor <= 1 && !nearestFilter -> {
+                        xbrzFactor = 1
+                        nearestFilter = true
+                    }
+                    xbrzFactor <= 1 && nearestFilter -> {
+                        xbrzFactor = 2
+                        nearestFilter = false
+                    }
+                    xbrzFactor == 2 -> {
+                        xbrzFactor = 3
+                        nearestFilter = false
+                    }
+                    xbrzFactor == 3 -> {
+                        xbrzFactor = 4
+                        nearestFilter = false
+                    }
+                    else -> {
+                        xbrzFactor = 1
+                        nearestFilter = false
+                    }
                 }
                 ed.putInt("xbrz_factor", xbrzFactor)
-                SnesCore.nativeSetXbrzFilter(xbrzFactor)
-            }
-            "nearest" -> {
-                nearestFilter = !nearestFilter
                 ed.putBoolean("nearest_filter", nearestFilter)
+                SnesCore.nativeSetXbrzFilter(xbrzFactor)
                 emuView.setNearestFilter(nearestFilter)
             }
             "core" -> {
