@@ -154,9 +154,13 @@ void ensure_mesen_init(const char *save_dir) {
         videoCfg.VideoFilter = VideoFilterType::None;
         g_emu->GetSettings()->SetVideoConfig(videoCfg);
 
+        SnesConfig snesCfg = g_emu->GetSettings()->GetSnesConfig();
+        snesCfg.Port1.Type = ControllerType::SnesController;
+        snesCfg.Port2.Type = ControllerType::SnesController;
+        g_emu->GetSettings()->SetSnesConfig(snesCfg);
+
         g_emu->GetVideoRenderer()->RegisterRenderingDevice(&g_video_dev);
         g_emu->GetSoundMixer()->RegisterAudioDevice(&g_audio_dev);
-        g_emu->RegisterInputProvider(&g_input_provider);
         g_mesen_initialized = true;
     }
 }
@@ -184,6 +188,7 @@ bool mesen_load_rom(const uint8_t *data, size_t size, const char *rom_path) {
     if (!g_emu->IsRunning()) {
         return false;
     }
+    g_emu->RegisterInputProvider(&g_input_provider);
     g_mesen_loaded = true;
     return true;
 }
