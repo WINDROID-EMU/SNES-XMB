@@ -59,13 +59,14 @@ public class EmulatorView extends View {
     private int frameH = 224;
     private int lastPadAlpha = -1;
 
-    private boolean aspect43 = true;
+    private boolean aspect43 = false;
     private boolean showFps = true;
     private boolean virtualPad = true;
     private int currentFps = 0;
 
     private int touchMask = 0;
     private int keyMask = 0;
+    private int axisMask = 0;
 
     private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -248,7 +249,7 @@ public class EmulatorView extends View {
     }
 
     private void syncInput() {
-        SnesCore.nativeSetInput(0, touchMask | keyMask);
+        SnesCore.nativeSetInput(0, touchMask | keyMask | axisMask);
     }
 
     @Override
@@ -682,5 +683,32 @@ public class EmulatorView extends View {
             return true;
         }
         return super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if ((event.getSource() & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK
+                && event.getAction() == MotionEvent.ACTION_MOVE) {
+            float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+            float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            float stickX = event.getAxisValue(MotionEvent.AXIS_X);
+            float stickY = event.getAxisValue(MotionEvent.AXIS_Y);
+
+            float x = Math.abs(hatX) > 0.35f ? hatX : stickX;
+            float y = Math.abs(hatY) > 0.35f ? hatY : stickY;
+
+            int newAxisMask = 0;
+            if (x < -0.35f) newAxisMask |= SnesCore.BTN_LEFT;
+            if (x > 0.35f) newAxisMask |= SnesCore.BTN_RIGHT;
+            if (y < -0.35f) newAxisMask |= SnesCore.BTN_UP;
+            if (y > 0.35f) newAxisMask |= SnesCore.BTN_DOWN;
+
+            if (newAxisMask != axisMask) {
+                axisMask = newAxisMask;
+                syncInput();
+            }
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
     }
 }

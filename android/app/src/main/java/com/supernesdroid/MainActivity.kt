@@ -2,19 +2,24 @@ package com.supernesdroid
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -118,11 +123,55 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
     private var gameLoaded = false
 
     private var audioEnabled = true
-    private var aspect43 = true
+    private var aspect43 = false
     private var showFps = true
     private var virtualPad = true
+    private var gamepadConnected = false
+    private var inputManager: InputManager? = null
     private var xbrzFactor = 1
+    private var snesCore = SnesCore.CORE_SNES9X
     private var libraryRaSyncing = false
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = refreshGamepadState(showToast = true)
+        override fun onInputDeviceRemoved(deviceId: Int) = refreshGamepadState(showToast = true)
+        override fun onInputDeviceChanged(deviceId: Int) = refreshGamepadState(showToast = false)
+    }
+
+    private fun hasPhysicalGamepad(): Boolean {
+        for (id in InputDevice.getDeviceIds()) {
+            val dev = InputDevice.getDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            val src = dev.sources
+            val isGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            val isJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (isGamepad || isJoystick) return true
+        }
+        return false
+    }
+
+    private fun effectiveVirtualPad(): Boolean = virtualPad && !gamepadConnected
+
+    private fun refreshGamepadState(showToast: Boolean) {
+        val nowConnected = hasPhysicalGamepad()
+        if (nowConnected != gamepadConnected) {
+            gamepadConnected = nowConnected
+            if (::emuView.isInitialized) {
+                emuView.setOptions(aspect43, showFps, effectiveVirtualPad())
+            }
+            if (currentCategory == CAT_SETTINGS) {
+                rebuildItems()
+            }
+            if (showToast) {
+                val msg = if (nowConnected) {
+                    "Controle Bluetooth/USB detectado — controles na tela ocultos"
+                } else {
+                    "Controle desconectado — controles na tela restaurados"
+                }
+                XmbToast.show(this, msg, "xmb/menu/controllers.png")
+            }
+        }
+    }
 
     @Volatile
     private var emuRunning = false
@@ -138,11 +187,17 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
 
         val prefs = getSharedPreferences("xmb_prefs", MODE_PRIVATE)
         audioEnabled = prefs.getBoolean("audio", true)
-        aspect43 = prefs.getBoolean("aspect43", true)
+        aspect43 = prefs.getBoolean("aspect43", false)
         showFps = prefs.getBoolean("fps", true)
         virtualPad = prefs.getBoolean("vpad", true)
+        gamepadConnected = hasPhysicalGamepad()
+        inputManager = (getSystemService(Context.INPUT_SERVICE) as? InputManager)?.apply {
+            registerInputDeviceListener(inputDeviceListener, Handler(Looper.getMainLooper()))
+        }
         xbrzFactor = prefs.getInt("xbrz_factor", 1)
+        snesCore = prefs.getInt("snes_core", SnesCore.CORE_SNES9X)
 
+        SnesCore.nativeSetCore(snesCore)
         SnesCore.nativeInit(saveDir.absolutePath)
         SnesCore.nativeSetXbrzFilter(xbrzFactor)
         raClient = RetroAchievementsClient(this)
@@ -157,7 +212,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
 
         emuView = EmulatorView(this, this).apply {
             visibility = View.GONE
-            setOptions(aspect43, showFps, virtualPad)
+            setOptions(aspect43, showFps, effectiveVirtualPad())
         }
 
         xmbContainer = FrameLayout(this)
@@ -500,6 +555,13 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
 
             CAT_SETTINGS -> {
                 items.add(XmbItem(
+                    title = "Núcleo SNES (Core)",
+                    subtitle = if (snesCore == SnesCore.CORE_MESEN2) "Mesen2 (Alta Precisão)" else "Snes9x (Rápido / Padrão)",
+                    badge = if (snesCore == SnesCore.CORE_MESEN2) "MESEN2" else "SNES9X",
+                    badgeColor = if (snesCore == SnesCore.CORE_MESEN2) Xmb.ACCENT else Xmb.TEXT_CC,
+                    iconAsset = "xmb/menu/advanced.png"
+                ) { toggleSetting("core") })
+                items.add(XmbItem(
                     title = "Filtro de Vídeo (xBRZ)",
                     subtitle = if (xbrzFactor <= 1) "Desativado (Nativo)" else "${xbrzFactor}xBRZ Suavização HD",
                     badge = if (xbrzFactor <= 1) "OFF" else "${xbrzFactor}xBRZ",
@@ -526,8 +588,16 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 ) { toggleSetting("fps") })
                 items.add(XmbItem(
                     title = "Controle Virtual na Tela",
-                    subtitle = if (virtualPad) "Ativado" else "Oculto (apenas gamepad físico)",
-                    badge = if (virtualPad) "ON" else "OFF",
+                    subtitle = when {
+                        !virtualPad -> "Oculto (apenas gamepad físico)"
+                        gamepadConnected -> "Oculto automaticamente (controle conectado)"
+                        else -> "Ativado (oculta ao conectar controle)"
+                    },
+                    badge = when {
+                        !virtualPad -> "OFF"
+                        gamepadConnected -> "AUTO"
+                        else -> "ON"
+                    },
                     iconAsset = "xmb/menu/controllers.png"
                 ) { toggleSetting("vpad") })
                 val updTag = availableUpdateTag
@@ -572,9 +642,19 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
                 ed.putInt("xbrz_factor", xbrzFactor)
                 SnesCore.nativeSetXbrzFilter(xbrzFactor)
             }
+            "core" -> {
+                snesCore = if (snesCore == SnesCore.CORE_SNES9X) SnesCore.CORE_MESEN2 else SnesCore.CORE_SNES9X
+                ed.putInt("snes_core", snesCore)
+                SnesCore.nativeSetCore(snesCore)
+                if (gameLoaded) {
+                    gameLoaded = false
+                    activeRomName = null
+                    activeRomBytes = null
+                }
+            }
         }
         ed.apply()
-        emuView.setOptions(aspect43, showFps, virtualPad)
+        emuView.setOptions(aspect43, showFps, effectiveVirtualPad())
         rebuildItems()
     }
 
@@ -1751,6 +1831,7 @@ class MainActivity : Activity(), EmulatorView.MenuCallback {
     }
 
     override fun onDestroy() {
+        inputManager?.unregisterInputDeviceListener(inputDeviceListener)
         TorrentStoreManager.removeListener(storeListener)
         stopEmulationLoop()
         SnesCore.nativeCheatReset()

@@ -87,7 +87,39 @@ add_library(snesdroid SHARED
     ${CORE_SOURCES_CXX}
 )
 
+set(MESEN2_DIR "${CORE_DIR}/external/mesen2")
+file(GLOB_RECURSE MESEN2_CORE_SRC "${MESEN2_DIR}/Core/*.cpp")
+file(GLOB_RECURSE MESEN2_UTIL_CPP "${MESEN2_DIR}/Utilities/*.cpp")
+file(GLOB_RECURSE MESEN2_UTIL_C "${MESEN2_DIR}/Utilities/*.c")
+file(GLOB_RECURSE MESEN2_7Z_C "${MESEN2_DIR}/SevenZip/*.c")
+file(GLOB_RECURSE MESEN2_LUA_C "${MESEN2_DIR}/Lua/*.c")
+
+add_library(mesen2_core STATIC
+    mesen_bridge.cpp
+    ${MESEN2_CORE_SRC}
+    ${MESEN2_UTIL_CPP}
+    ${MESEN2_UTIL_C}
+    ${MESEN2_7Z_C}
+    ${MESEN2_LUA_C}
+)
+
+target_include_directories(mesen2_core PUBLIC
+    "${MESEN2_DIR}"
+    "${MESEN2_DIR}/Core"
+    "${MESEN2_DIR}/Utilities"
+)
+
+target_compile_options(mesen2_core PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-std=c++17>
+    $<$<COMPILE_LANGUAGE:CXX>:-fexceptions>
+    -O3
+    -Wno-switch
+    -Wno-unused-function
+    -Wno-sign-compare
+)
+
 target_link_libraries(snesdroid
+    mesen2_core
     android
     jnigraphics
     log

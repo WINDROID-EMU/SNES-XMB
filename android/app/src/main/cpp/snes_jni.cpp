@@ -12,6 +12,7 @@
 
 #include "libretro.h"
 #include "filter/xbrz.h"
+#include "mesen_bridge.h"
 
 #define LOG_TAG "SnesDroidJNI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -22,6 +23,7 @@ static constexpr int MAX_H = 480;
 static constexpr size_t MAX_AUDIO_SAMPLES = 32768;
 
 static std::string g_save_dir;
+static int g_active_core = 0; // 0 = Snes9x, 1 = Mesen2
 static bool g_core_initialized = false;
 static bool g_game_loaded = false;
 static enum retro_pixel_format g_pixel_format = RETRO_PIXEL_FORMAT_RGB565;
@@ -163,6 +165,29 @@ static int16_t retro_input_state_cb(unsigned port, unsigned device, unsigned ind
 extern "C" {
 
 JNIEXPORT void JNICALL
+Java_com_supernesdroid_SnesCore_nativeSetCore(JNIEnv *, jclass, jint coreId) {
+    int target = (coreId == 1) ? 1 : 0;
+    if (g_active_core != target && g_game_loaded) {
+        if (g_active_core == 1) {
+            mesen_unload();
+        } else {
+            retro_unload_game();
+        }
+        g_game_loaded = false;
+    }
+    g_active_core = target;
+    if (g_active_core == 1 && !g_save_dir.empty()) {
+        mesen_init(g_save_dir.c_str());
+    }
+    LOGI("Active SNES core set to: %s", g_active_core == 1 ? "Mesen2" : "Snes9x");
+}
+
+JNIEXPORT jint JNICALL
+Java_com_supernesdroid_SnesCore_nativeGetCore(JNIEnv *, jclass) {
+    return static_cast<jint>(g_active_core);
+}
+
+JNIEXPORT void JNICALL
 Java_com_supernesdroid_SnesCore_nativeInit(JNIEnv *env, jclass, jstring saveDir) {
     const char *dir = env->GetStringUTFChars(saveDir, nullptr);
     g_save_dir = dir ? dir : "";
@@ -179,13 +204,20 @@ Java_com_supernesdroid_SnesCore_nativeInit(JNIEnv *env, jclass, jstring saveDir)
         g_core_initialized = true;
         LOGI("Snes9x core initialized (saveDir=%s)", g_save_dir.c_str());
     }
+    if (g_active_core == 1) {
+        mesen_init(g_save_dir.c_str());
+    }
 }
 
 JNIEXPORT jboolean JNICALL
 Java_com_supernesdroid_SnesCore_nativeLoadRom(JNIEnv *env, jclass, jbyteArray romBytes, jstring romName) {
     if (!g_core_initialized) return JNI_FALSE;
     if (g_game_loaded) {
-        retro_unload_game();
+        if (g_active_core == 1) {
+            mesen_unload();
+        } else {
+            retro_unload_game();
+        }
         g_game_loaded = false;
     }
 
@@ -199,13 +231,29 @@ Java_com_supernesdroid_SnesCore_nativeLoadRom(JNIEnv *env, jclass, jbyteArray ro
     g_rom_path = g_save_dir + "/" + (name ? name : "game.sfc");
     if (name) env->ReleaseStringUTFChars(romName, name);
 
+    g_audio_count = 0;
+
+    if (g_active_core == 1) {
+        mesen_init(g_save_dir.c_str());
+        if (!mesen_load_rom(g_rom_data.data(), g_rom_data.size(), g_rom_path.c_str())) {
+            LOGE("mesen_load_rom failed for %s", g_rom_path.c_str());
+            return JNI_FALSE;
+        }
+        g_game_loaded = true;
+        g_frame_is_565 = false;
+        g_frame_w = 256;
+        g_frame_h = 224;
+        g_target_fps = mesen_get_fps();
+        LOGI("Mesen2 ROM loaded: %s (%.2f fps)", g_rom_path.c_str(), g_target_fps);
+        return JNI_TRUE;
+    }
+
     struct retro_game_info info{};
     info.path = g_rom_path.c_str();
     info.data = g_rom_data.data();
     info.size = g_rom_data.size();
     info.meta = nullptr;
 
-    g_audio_count = 0;
     if (!retro_load_game(&info)) {
         LOGE("retro_load_game failed for %s", g_rom_path.c_str());
         return JNI_FALSE;
@@ -271,7 +319,13 @@ Java_com_supernesdroid_SnesCore_nativeRunFrameStep(JNIEnv *env, jclass, jintArra
     if (!g_game_loaded) return 0;
 
     g_audio_count = 0;
-    retro_run();
+    if (g_active_core == 1) {
+        g_frame_is_565 = false;
+        mesen_run_frame(g_frame_buf, MAX_W, MAX_H, &g_frame_w, &g_frame_h,
+                        g_audio_buf, MAX_AUDIO_SAMPLES, &g_audio_count);
+    } else {
+        retro_run();
+    }
 
     int outW = g_frame_w;
     int outH = g_frame_h;
@@ -364,7 +418,13 @@ Java_com_supernesdroid_SnesCore_nativeRunFrame(JNIEnv *env, jclass, jintArray ou
     if (!g_game_loaded) return 0;
 
     g_audio_count = 0;
-    retro_run();
+    if (g_active_core == 1) {
+        g_frame_is_565 = false;
+        mesen_run_frame(g_frame_buf, MAX_W, MAX_H, &g_frame_w, &g_frame_h,
+                        g_audio_buf, MAX_AUDIO_SAMPLES, &g_audio_count);
+    } else {
+        retro_run();
+    }
 
     int outW = g_frame_w;
     int outH = g_frame_h;
@@ -408,20 +468,29 @@ JNIEXPORT void JNICALL
 Java_com_supernesdroid_SnesCore_nativeSetInput(JNIEnv *, jclass, jint port, jint mask) {
     if (port >= 0 && port < 2) {
         g_joypad_mask[port] = static_cast<uint32_t>(mask);
+        mesen_set_input(port, static_cast<uint32_t>(mask));
     }
 }
 
 JNIEXPORT void JNICALL
 Java_com_supernesdroid_SnesCore_nativeReset(JNIEnv *, jclass) {
     if (g_game_loaded) {
-        retro_reset();
+        if (g_active_core == 1) {
+            mesen_reset();
+        } else {
+            retro_reset();
+        }
     }
 }
 
 JNIEXPORT void JNICALL
 Java_com_supernesdroid_SnesCore_nativeUnload(JNIEnv *, jclass) {
     if (g_game_loaded) {
-        retro_unload_game();
+        if (g_active_core == 1) {
+            mesen_unload();
+        } else {
+            retro_unload_game();
+        }
         g_game_loaded = false;
     }
 }
@@ -429,6 +498,12 @@ Java_com_supernesdroid_SnesCore_nativeUnload(JNIEnv *, jclass) {
 JNIEXPORT jboolean JNICALL
 Java_com_supernesdroid_SnesCore_nativeSaveState(JNIEnv *env, jclass, jstring path) {
     if (!g_game_loaded) return JNI_FALSE;
+    if (g_active_core == 1) {
+        const char *p = env->GetStringUTFChars(path, nullptr);
+        bool ok = p && mesen_save_state(p);
+        if (p) env->ReleaseStringUTFChars(path, p);
+        return ok ? JNI_TRUE : JNI_FALSE;
+    }
     size_t sz = retro_serialize_size();
     if (sz == 0) return JNI_FALSE;
     std::vector<uint8_t> buf(sz);
@@ -445,6 +520,12 @@ Java_com_supernesdroid_SnesCore_nativeSaveState(JNIEnv *env, jclass, jstring pat
 JNIEXPORT jboolean JNICALL
 Java_com_supernesdroid_SnesCore_nativeLoadState(JNIEnv *env, jclass, jstring path) {
     if (!g_game_loaded) return JNI_FALSE;
+    if (g_active_core == 1) {
+        const char *p = env->GetStringUTFChars(path, nullptr);
+        bool ok = p && mesen_load_state(p);
+        if (p) env->ReleaseStringUTFChars(path, p);
+        return ok ? JNI_TRUE : JNI_FALSE;
+    }
     const char *p = env->GetStringUTFChars(path, nullptr);
     FILE *f = p ? std::fopen(p, "rb") : nullptr;
     if (p) env->ReleaseStringUTFChars(path, p);
@@ -466,14 +547,21 @@ Java_com_supernesdroid_SnesCore_nativeLoadState(JNIEnv *env, jclass, jstring pat
 JNIEXPORT jint JNICALL
 Java_com_supernesdroid_SnesCore_nativeGetMemorySize(JNIEnv *, jclass, jint memId) {
     if (!g_game_loaded) return 0;
+    if (g_active_core == 1) {
+        return static_cast<jint>(mesen_get_memory_size(memId));
+    }
     return static_cast<jint>(retro_get_memory_size(static_cast<unsigned>(memId)));
 }
 
 JNIEXPORT jint JNICALL
 Java_com_supernesdroid_SnesCore_nativeReadMemory(JNIEnv *env, jclass, jint memId, jint offset, jbyteArray outBuf) {
     if (!g_game_loaded || !outBuf || offset < 0) return 0;
-    size_t total = retro_get_memory_size(static_cast<unsigned>(memId));
-    const void *ptr = retro_get_memory_data(static_cast<unsigned>(memId));
+    size_t total = (g_active_core == 1)
+                       ? mesen_get_memory_size(memId)
+                       : retro_get_memory_size(static_cast<unsigned>(memId));
+    const void *ptr = (g_active_core == 1)
+                          ? mesen_get_memory_data(memId)
+                          : retro_get_memory_data(static_cast<unsigned>(memId));
     if (!ptr || static_cast<size_t>(offset) >= total) return 0;
 
     jsize reqLen = env->GetArrayLength(outBuf);
@@ -488,7 +576,9 @@ Java_com_supernesdroid_SnesCore_nativeReadMemory(JNIEnv *env, jclass, jint memId
 
 JNIEXPORT void JNICALL
 Java_com_supernesdroid_SnesCore_nativeCheatReset(JNIEnv *, jclass) {
-    if (g_core_initialized) {
+    if (g_active_core == 1) {
+        mesen_cheat_reset();
+    } else if (g_core_initialized) {
         retro_cheat_reset();
     }
 }
@@ -498,7 +588,11 @@ Java_com_supernesdroid_SnesCore_nativeCheatSet(JNIEnv *env, jclass, jint index, 
     if (!g_game_loaded || !codeStr) return;
     const char *code = env->GetStringUTFChars(codeStr, nullptr);
     if (code) {
-        retro_cheat_set(static_cast<unsigned>(index), enabled == JNI_TRUE, code);
+        if (g_active_core == 1) {
+            mesen_cheat_set(index, enabled == JNI_TRUE, code);
+        } else {
+            retro_cheat_set(static_cast<unsigned>(index), enabled == JNI_TRUE, code);
+        }
         env->ReleaseStringUTFChars(codeStr, code);
     }
 }

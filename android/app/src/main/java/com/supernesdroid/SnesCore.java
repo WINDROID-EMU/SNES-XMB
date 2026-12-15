@@ -21,8 +21,13 @@ public final class SnesCore {
     public static final int MEM_SAVE_RAM = 0;
     public static final int MEM_SYSTEM_RAM = 2;
 
+    public static final int CORE_SNES9X = 0;
+    public static final int CORE_MESEN2 = 1;
+
     private SnesCore() {}
 
+    public static native void nativeSetCore(int coreId);
+    public static native int nativeGetCore();
     public static native void nativeInit(String saveDir);
     public static native boolean nativeLoadRom(byte[] romData, String romName);
     public static native int nativeRunFrame(int[] outPixels, int[] outDims);
